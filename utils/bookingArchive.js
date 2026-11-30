@@ -20,6 +20,8 @@ const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
 // în lista activă, pentru că panoul de administrare le afișează.
 const archiveBefore = (now = moment()) => moment(now).tz(TZ).subtract(1, "day").format("YYYY-MM-DD");
 
+const brusselsToday = (now = moment()) => moment(now).tz(TZ).format("YYYY-MM-DD");
+
 // O dată care nu poate fi citită exact nu e arhivată niciodată.
 const isArchivable = (b, before) => {
   const d = canonicalDate(b && b.data);
@@ -82,10 +84,18 @@ async function archivePastBookings({ limit = MAX_PER_RUN, dryRun = false, now } 
     const past = all
       .filter((b) => isArchivable(b, before))
       .sort((a, b) => canonicalDate(a.data).localeCompare(canonicalDate(b.data)) || (String(a._id) < String(b._id) ? -1 : 1));
+    // O programare pe care detectorul o știe încă viitoare a fost mutată pe o zi trecută în
+    // ultimele minute: rămâne activă până o vede detectorul (și anunță clinica).
+    const snaps = byId(await BookingSnapshot.find({ _id: { $in: past.map((b) => b._id) } }).select({ data: 1 }).lean());
+    const ready = past.filter((b) => {
+      const s = snaps.get(String(b._id));
+      return !s || isArchivable(s, before);
+    });
     const result = {
       before,
       active: all.length,
       past: past.length,
+      waiting: past.length - ready.length,
       unreadable: all.filter((b) => !canonicalDate(b.data)).length,
       moved: 0,
       changed: 0,
@@ -98,7 +108,7 @@ async function archivePastBookings({ limit = MAX_PER_RUN, dryRun = false, now } 
     const upcoming = all.filter((b) => !isArchivable(b, before)).map((b) => b._id);
     if (upcoming.length) await ArchivedBooking.deleteMany({ _id: { $in: upcoming } });
 
-    const todo = past.slice(0, limit);
+    const todo = ready.slice(0, limit);
     for (let i = 0; i < todo.length; i += BATCH) {
       const r = await moveBatch(todo.slice(i, i + BATCH));
       result.moved += r.moved.length;
@@ -151,4 +161,12 @@ async function restoreArchived(id) {
   return { restored: true };
 }
 
-module.exports = { archivePastBookings, runNightlyArchive, restoreArchived, archiveBefore, isArchivable };
+module.exports = {
+  archivePastBookings,
+  runNightlyArchive,
+  restoreArchived,
+  archiveBefore,
+  isArchivable,
+  brusselsToday,
+  assertClock,
+};

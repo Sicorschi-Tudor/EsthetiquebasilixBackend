@@ -4,7 +4,8 @@ const BookingSnapshot = require("../Models/BookingSnapshotModel");
 const ArchivedBooking = require("../Models/ArchivedBookingModel");
 const EmailOutbox = require("../Models/EmailOutboxModel");
 const { sendClinicAlerts } = require("./emailService");
-const { pickBooking, hasStarted, isKnownSlot } = require("./bookingRules");
+const { pickBooking, hasStarted, isKnownSlot, canonicalDate } = require("./bookingRules");
+const { archiveBefore, isArchivable, brusselsToday, assertClock } = require("./bookingArchive");
 
 // Detector de modificări făcute ÎN AFARA aplicației (direct în MongoDB, sau prin
 // apeluri API străine care nu lasă urmă). La fiecare scanare compară rezervările cu
@@ -59,6 +60,13 @@ async function movedToArchive(s) {
   return !!a && sameFields(a, s);
 }
 
+// O programare viitoare a fost mutată (chiar și din panou) pe o zi deja TRECUTĂ: dispare
+// din listă și ar ajunge în arhivă → clinica trebuie anunțată.
+const movedToPast = (before, after) => {
+  const day = canonicalDate(after.data);
+  return !!day && day < brusselsToday() && !hasStarted(before.data, before.time);
+};
+
 // Merită alertă? Programarea (înainte SAU după modificare) e încă în viitor — sau
 // data/ora nu pot fi interpretate (scrise greșit în afara aplicației): mai bine o
 // alertă în plus decât una lipsă.
@@ -67,9 +75,10 @@ const needsAlert = (b, before) =>
 
 // Înregistrează O SINGURĂ DATĂ o modificare externă (și când două instanțe scanează
 // simultan, în timpul unui deploy). Emailul către clinică e trimis de flushAlerts().
-async function record(kind, booking, before) {
+async function record(kind, booking, before, since) {
   const dup = { action: kind, bookingId: booking._id };
-  if (kind === "external-update") {
+  if (since) dup.at = { $gte: since };
+  if (kind === "external-update" || kind === "moved-to-past") {
     // Aceeași modificare = aceeași stare nouă, față de aceeași stare veche.
     for (const f of FIELDS) if (booking[f] != null) dup[f] = booking[f];
     if (before && before.seenAt) dup.at = { $gte: before.seenAt };
@@ -144,8 +153,41 @@ async function detectChanges() {
   for (const b of changed) {
     const s = snapById.get(String(b._id));
     if (!(await viaApp("update", b, s.seenAt))) await record("external-update", b, s);
+    else if (movedToPast(s, b)) await record("moved-to-past", b, s);
     await BookingSnapshot.updateOne({ _id: b._id }, { $set: snapshotOf(b, loadedAt) });
   }
+}
+
+// Arhiva e doar pentru programări TRECUTE. Una care nu e trecută (de ieri, de azi, viitoare
+// sau cu o dată care nu poate fi citită) a ajuns acolo din greșeală și a dispărut din listă.
+// Se verifică direct arhiva, la fiecare scanare, independent de starea salvată.
+async function wronglyArchived() {
+  const before = archiveBefore();
+  const rows = await ArchivedBooking.find({
+    $or: [
+      { data: { $gte: before } },
+      { data: { $not: /^\d{4}-\d{2}-\d{2}$/ } }, // alt format: verificat exact mai jos
+    ],
+  }).lean();
+  const out = [];
+  for (const r of rows) {
+    if (isArchivable(r, before)) continue;
+    if (await TaskModel.exists({ _id: r._id })) continue; // e activă: doar o copie depășită
+    // Deja semnalată de la această arhivare încoace (ori ca dispărută, ori ca arhivată greșit).
+    const since = r.archivedAt ? new Date(new Date(r.archivedAt).getTime() - CLOCK_SKEW_MS) : null;
+    const seen = { action: { $in: ["external-archive", "external-delete"] }, bookingId: r._id };
+    if (since) seen.at = { $gte: since };
+    if (await BookingAudit.exists(seen)) continue;
+    out.push({ row: r, since });
+  }
+  return out;
+}
+
+async function detectArchiveMistakes() {
+  if (!(await wronglyArchived()).length) return;
+  await assertClock(); // ceas greșit pe server → nu tragem concluzii din date
+  await pause(RECHECK_MS); // ex. o readucere din arhivă aflată în curs
+  for (const { row, since } of await wronglyArchived()) await record("external-archive", row, null, since);
 }
 
 // Trimite clinicii alertele în așteptare: UN SINGUR email per scanare (rezumat dacă
@@ -211,6 +253,11 @@ async function scanBookingsOnce() {
       await detectChanges();
     } catch (e) {
       console.error("[watcher] scan error:", e.message);
+    }
+    try {
+      await detectArchiveMistakes();
+    } catch (e) {
+      console.error("[watcher] archive check error:", e.message);
     }
     try {
       await flushAlerts();

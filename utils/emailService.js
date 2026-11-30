@@ -245,13 +245,26 @@ const ALERTS = {
     advice:
       "La cliente n'a pas été informée de cette modification. Vérifiez-la et prévenez-la si nécessaire.",
   },
+  "external-archive": {
+    title: "Rendez-vous DISPARU : déplacé par erreur dans les archives",
+    advice:
+      "Ce rendez-vous n'est pas encore passé, mais il n'apparaît plus ni sur le site ni dans le panneau. La cliente n'a reçu AUCUN e-mail. S'il est toujours valable, recréez-le dans le panneau d'administration ; sinon, prévenez la cliente.",
+  },
+  "moved-to-past": {
+    title: "Rendez-vous déplacé vers une date PASSÉE",
+    advice:
+      "Ce rendez-vous à venir a été modifié avec une date déjà passée : il n'apparaît plus dans la liste et sera archivé. Si c'est une erreur, recréez-le dans le panneau d'administration avec la bonne date.",
+  },
 };
 
 const ALERT_PLURAL = {
-  "external-delete": "SUPPRIMÉS",
-  "external-create": "AJOUTÉS",
-  "external-update": "MODIFIÉS",
+  "external-delete": "SUPPRIMÉS en dehors de l'application",
+  "external-create": "AJOUTÉS en dehors de l'application",
+  "external-update": "MODIFIÉS en dehors de l'application",
+  "external-archive": "DISPARUS : déplacés par erreur dans les archives",
+  "moved-to-past": "déplacés vers une date PASSÉE",
 };
+const OUTSIDE_APP = ["external-delete", "external-create", "external-update"];
 const MAX_ALERTS_LISTED = 50;
 
 function alertBlock(row) {
@@ -274,8 +287,10 @@ async function sendClinicAlerts(rows) {
     list.length === 1
       ? `⚠ ${ALERTS[list[0].action].title}`
       : kinds.size === 1
-      ? `⚠ ${list.length} rendez-vous ${ALERT_PLURAL[list[0].action]} en dehors de l'application`
-      : `⚠ ${list.length} rendez-vous changés en dehors de l'application`;
+      ? `⚠ ${list.length} rendez-vous ${ALERT_PLURAL[list[0].action]}`
+      : [...kinds].every((k) => OUTSIDE_APP.includes(k))
+      ? `⚠ ${list.length} rendez-vous changés en dehors de l'application`
+      : `⚠ ${list.length} rendez-vous à vérifier`;
   const shown = list.slice(0, MAX_ALERTS_LISTED);
   const intro =
     list.length > 1 ? `<p><strong>${list.length} changements</strong> ont été détectés :</p>` : "";
@@ -286,7 +301,7 @@ async function sendClinicAlerts(rows) {
   const html = `
 <p>Chère Madame,</p>${intro}
 ${shown.map(alertBlock).join("\n<hr />\n")}${more}
-<p>Cette alerte est automatique : toute suppression ou modification faite directement dans la base de données (ou via un accès non autorisé) est détectée.</p>`;
+<p>Cette alerte est automatique : toute suppression ou modification faite directement dans la base de données (ou via un accès non autorisé) est détectée, de même que tout rendez-vous à venir déplacé par erreur dans les archives ou vers une date passée.</p>`;
   await sendMail(CLINIC_EMAIL, subject, html);
 }
 
