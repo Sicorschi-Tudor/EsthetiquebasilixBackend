@@ -12,7 +12,9 @@ const { checkNextDayRecord } = require("./controllers/TaskControllers");
 const { sendPartnerInquiry } = require("./utils/emailService");
 const { startOutboxWorker, activeSends } = require("./utils/emailOutbox");
 const { startBookingWatcher } = require("./utils/bookingWatcher");
-const { setSlotIndexActive } = require("./utils/bookingRules");
+const { runNightlyArchive } = require("./utils/bookingArchive");
+const ArchivedBooking = require("./Models/ArchivedBookingModel");
+const { setSlotIndexActive, TZ } = require("./utils/bookingRules");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -50,6 +52,24 @@ async function ensureSlotIndex() {
   return slotIndexOk;
 }
 
+// Colecția de programări nu trebuie să aibă LIMITĂ de mărime („capped"): când e plină,
+// MongoDB șterge singur cea mai veche rezervare la fiecare una nouă (scripts/uncap.js).
+let bookingsCapped = null;
+async function checkCapped() {
+  try {
+    const [info] = await mongoose.connection.db.listCollections({ name: TaskModel.collection.name }).toArray();
+    bookingsCapped = !!(info && info.options && info.options.capped);
+    if (bookingsCapped) {
+      console.error(
+        `⚠️ Colecția de programări are LIMITĂ (${info.options.size} octeți): rezervările vechi dispar singure. ` +
+          "Rulează: node scripts/uncap.js --apply"
+      );
+    }
+  } catch (e) {
+    console.error("Capped check failed:", e.message);
+  }
+}
+
 // O eroare neprevăzută într-o cerere nu trebuie să oprească tot serverul
 // (rezervările în curs și emailurile s-ar pierde odată cu el).
 process.on("unhandledRejection", (reason) => {
@@ -76,6 +96,8 @@ const startServer = async () => {
         : "⚠️ Unique index {data,time} LIPSEȘTE. Rulează scriptul de migrare (dedup + createIndex)."
     );
 
+    await checkCapped();
+
     // Reverificare periodică: dacă indexul dispare vreodată, e recreat automat,
     // iar până atunci controller-ele aplică verificarea anti-dublură suplimentară.
     setInterval(async () => {
@@ -84,6 +106,7 @@ const startServer = async () => {
       if (before !== slotIndexOk) {
         console.log(`Unique index {data,time} state changed: ${before} → ${slotIndexOk}`);
       }
+      await checkCapped();
     }, Number(process.env.INDEX_CHECK_INTERVAL_MS) || 5 * 60 * 1000);
 
     try {
@@ -148,6 +171,12 @@ if (process.env.DISABLE_CRON !== "1") {
   cron.schedule("0 9 * * *", async () => {
     await checkNextDayRecord();
   });
+
+  // În fiecare noapte (03:30, ora Bruxelles-ului): programările mai vechi de ieri trec
+  // din lista activă în arhivă.
+  if (process.env.DISABLE_ARCHIVE !== "1") {
+    cron.schedule("30 3 * * *", runNightlyArchive, { timezone: TZ });
+  }
 }
 
 // Stare de sănătate (fără date personale): baza de date, indexul anti-dublură și
@@ -155,14 +184,17 @@ if (process.env.DISABLE_CRON !== "1") {
 app.get("/health", async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
-    const [pending, failed] = await Promise.all([
+    const [pending, failed, active, archived] = await Promise.all([
       EmailOutbox.countDocuments({ status: { $in: ["pending", "sending"] } }),
       EmailOutbox.countDocuments({ status: "failed" }),
+      TaskModel.estimatedDocumentCount(),
+      ArchivedBooking.estimatedDocumentCount(),
     ]);
     res.json({
       db: mongoose.connection.readyState === 1 ? "ok" : "down",
       uniqueSlotIndex: slotIndexOk,
       emailOutbox: { pending, failed },
+      bookings: { active, archived, capped: bookingsCapped },
     });
   } catch (e) {
     res.status(500).json({ db: "error", error: e.message });

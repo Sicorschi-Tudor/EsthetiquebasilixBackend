@@ -1,6 +1,7 @@
 const TaskModel = require("../Models/TaskModels");
 const BookingAudit = require("../Models/BookingAuditModel");
 const BookingSnapshot = require("../Models/BookingSnapshotModel");
+const ArchivedBooking = require("../Models/ArchivedBookingModel");
 const EmailOutbox = require("../Models/EmailOutboxModel");
 const { sendClinicAlerts } = require("./emailService");
 const { pickBooking, hasStarted, isKnownSlot } = require("./bookingRules");
@@ -50,6 +51,12 @@ async function viaApp(action, b, since) {
     else jq.kind = "confirmation";
   }
   return !!(await EmailOutbox.exists(jq));
+}
+
+// Mutată în arhivă de aplicație (utils/bookingArchive.js), exact în starea cunoscută?
+async function movedToArchive(s) {
+  const a = await ArchivedBooking.findById(s._id).lean();
+  return !!a && sameFields(a, s);
 }
 
 // Merită alertă? Programarea (înainte SAU după modificare) e încă în viitor — sau
@@ -125,7 +132,7 @@ async function detectChanges() {
 
   for (const s of removed) {
     if (await TaskModel.exists({ _id: s._id })) continue; // a reapărut: decide scanarea următoare
-    if (!(await viaApp("delete", s))) await record("external-delete", s);
+    if (!(await movedToArchive(s)) && !(await viaApp("delete", s))) await record("external-delete", s);
     await BookingSnapshot.deleteOne({ _id: s._id });
   }
   for (const b of added) {
