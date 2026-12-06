@@ -52,13 +52,24 @@ const clean = (v) => (v == null ? "" : String(v).trim());
 const isScalar = (v) => v == null || typeof v === "string" || typeof v === "number";
 
 // Validează și curăță o rezervare COMPLETĂ. Întoarce { value } sau { error }.
-function validateBooking(body) {
+// calendar „ongles": ora e un început de interval (pas de 15 min, serviciul trebuie să se
+// termine până la închidere), iar `value.duration` = durata serviciului (minute).
+// Estetica (implicit): exact ca înainte, sloturi fixe de o oră.
+function validateBooking(body, { calendar } = {}) {
   for (const f of BOOKING_FIELDS) {
     if (!isScalar(body[f])) return { error: `Invalid field: ${f}` };
   }
   const data = canonicalDate(body.data);
   if (!data) return { error: "Invalid date" };
-  const time = canonicalTime(body.time);
+  let time;
+  let duration = null;
+  if (calendar === "ongles") {
+    const { nailDuration, canonicalNailTime } = require("./calendars");
+    duration = nailDuration(body.service);
+    time = duration ? canonicalNailTime(body.time, duration) : null;
+  } else {
+    time = canonicalTime(body.time);
+  }
   if (!time) return { error: "Invalid time slot" };
   const value = { data, time };
   for (const f of ["name", "surname", "service", "tel", "email"]) {
@@ -68,6 +79,7 @@ function validateBooking(body) {
     value[f] = v;
   }
   if (!EMAIL_RE.test(value.email)) return { error: "Invalid email" };
+  if (duration) value.duration = duration;
   return { value };
 }
 
@@ -138,7 +150,10 @@ function slotMoment(data, time) {
   const d = canonicalDate(data) || clean(data);
   const t = canonicalTime(time) || clean(time);
   const h = parseInt(t, 10);
-  return moment.tz(`${d} ${String(h).padStart(2, "0")}:00`, "YYYY-MM-DD HH:mm", true, TZ);
+  // Programările la unghii pot începe și la :15, :30, :45 (ex. „14h15").
+  const mm = /^\d{1,2}[h:.](\d{2})$/i.exec(t);
+  const min = mm && +mm[1] < 60 ? mm[1] : "00";
+  return moment.tz(`${d} ${String(h).padStart(2, "0")}:${min}`, "YYYY-MM-DD HH:mm", true, TZ);
 }
 
 // Ca pe site: o zi trecută e „Passé"; în ziua curentă, ora curentă și cele
@@ -147,7 +162,11 @@ function isPastSlot(data, time, now = moment().tz(TZ)) {
   const start = slotMoment(data, time);
   if (!start.isValid()) return true;
   if (start.clone().startOf("day").isBefore(now.clone().startOf("day"))) return true;
-  if (start.isSame(now, "day")) return start.hour() <= now.hour();
+  if (start.isSame(now, "day")) {
+    // Început la fix (estetică): ca înainte, ora curentă e deja trecută.
+    // Început la :15/:30/:45 (unghii): trecut doar dacă momentul a sosit.
+    return start.minute() === 0 ? start.hour() <= now.hour() : !start.isAfter(now);
+  }
   return false;
 }
 

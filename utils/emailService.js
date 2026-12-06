@@ -1,6 +1,7 @@
 const fs = require("fs");
 const nodemailer = require("nodemailer");
 const { buildIcs, buildCancelIcs } = require("./calendar");
+const { nailTechEmail, timeLabel } = require("./calendars");
 
 // Credențialele pot veni din variabile de mediu (recomandat); valorile actuale
 // rămân ca rezervă ca producția să funcționeze și fără ele setate.
@@ -46,8 +47,15 @@ function sendMail(to, subject, html, extra = {}) {
     }
     const attachments = (extra.attachments || []).map((a) => {
       const c = String(a.content || "");
-      const field = (k) => ((new RegExp(`^${k}:(.*)$`, "m").exec(c) || [])[1] || "").trim();
-      return { filename: a.filename, method: field("METHOD"), uid: field("UID"), status: field("STATUS") };
+      const field = (k) => ((new RegExp(`^${k}(?:;[^:]*)?:(.*)$`, "m").exec(c) || [])[1] || "").trim();
+      return {
+        filename: a.filename,
+        method: field("METHOD"),
+        uid: field("UID"),
+        status: field("STATUS"),
+        dtstart: field("DTSTART"),
+        dtend: field("DTEND"),
+      };
     });
     const write = () => {
       const entry = { at: new Date().toISOString(), to, subject, attachments, html };
@@ -77,13 +85,32 @@ function sendMail(to, subject, html, extra = {}) {
 // Emailul către CLIENTĂ trebuie să reușească (altfel se reîncearcă din coadă).
 // Copia către clinică e „best effort": dacă pică, doar se loghează — astfel un
 // eșec la clinică nu mai poate provoca trimiterea dublă a emailului către clientă.
-async function sendClientThenClinic(client, clinic) {
+async function sendClientThenClinic(client, clinic, staff) {
   await sendMail(client.to, client.subject, client.html, client.extra || {});
   try {
     await sendMail(CLINIC_EMAIL, clinic.subject, clinic.html);
   } catch (e) {
     console.error(`Clinic copy failed (${clinic.subject}):`, e.message);
   }
+  // Meșterul de unghii primește un email separat (tot „best effort", ca la clinică).
+  if (staff && staff.to) {
+    try {
+      await sendMail(staff.to, staff.subject, staff.html);
+    } catch (e) {
+      console.error(`Staff copy failed (${staff.subject}):`, e.message);
+    }
+  }
+}
+
+// Programările la unghii: subiectul copiei pentru salon le deosebește, iar meșterul
+// de unghii (adresa din NAIL_TECH_EMAIL) primește propriul email.
+const isNails = (opts) => !!opts && opts.calendar === "ongles";
+const clinicSubject = (subject, opts) => (isNails(opts) ? `${subject} – Ongles` : subject);
+function nailTechCopy(opts, subject, html) {
+  if (!isNails(opts)) return null;
+  const to = nailTechEmail();
+  if (!to) return null;
+  return { to, subject, html: `<p>Bonjour,</p>${html}<p>Vous retrouvez tous vos rendez-vous sur la page « Ongles » du panneau d'administration.</p>` };
 }
 
 // Valorile introduse de utilizatori sunt escape-uite înainte de a intra în HTML.
@@ -106,7 +133,10 @@ function displayDate(dateStr) {
   return str;
 }
 
-function detailsList({ data, email, name, service, surname, tel, time }) {
+function detailsList(booking) {
+  const { data, email, name, service, surname, tel } = booking;
+  // Unghii: intervalul („14h15 – 15h20"); estetică: ora, ca înainte.
+  const time = timeLabel(booking);
   return `
 <ul>
   <li><strong>Nom :</strong> ${esc(name)}</li>
@@ -129,7 +159,7 @@ function icsAttachment(booking) {
 }
 
 // Trimite email de confirmare rezervare către client și clinică
-async function sendBookingConfirmation(booking) {
+async function sendBookingConfirmation(booking, opts = {}) {
   const userHtml = `
 <p>Inscription réussie!</p>
 <p>Votre rendez-vous a été enregistré avec succès.</p>${detailsList(booking)}
@@ -148,17 +178,18 @@ async function sendBookingConfirmation(booking) {
       html: userHtml,
       extra: icsAttachment(booking),
     },
-    { subject: "Un nouvel horaire", html: clinicHtml }
+    { subject: clinicSubject("Un nouvel horaire", opts), html: clinicHtml },
+    nailTechCopy(opts, "Nouveau rendez-vous – Ongles", `<p>Un nouveau rendez-vous a été pris :</p>${detailsList(booking)}`)
   );
 }
 
 // Trimite email de MODIFICARE (dată/oră/serviciu schimbate de administrator).
 // Dacă s-a schimbat slotul, emailul spune clar că vechiul rendez-vous e înlocuit.
-async function sendBookingModification(booking, previous) {
+async function sendBookingModification(booking, previous, opts = {}) {
   const moved =
     previous && previous.data && (previous.data !== booking.data || previous.time !== booking.time);
   const oldLine = moved
-    ? `<p>Ancien rendez-vous : <strong>${esc(displayDate(previous.data))} à ${esc(previous.time)}</strong> — remplacé par le nouveau ci-dessous.</p>`
+    ? `<p>Ancien rendez-vous : <strong>${esc(displayDate(previous.data))} à ${esc(timeLabel(previous))}</strong> — remplacé par le nouveau ci-dessous.</p>`
     : "";
   // Vechiul eveniment din calendarul clientei (cu alarma lui) trebuie scos, altfel ea
   // poate veni la ora veche — exact situația a două cliente pe același slot.
@@ -182,6 +213,9 @@ async function sendBookingModification(booking, previous) {
             ...booking,
             data: previous.data,
             time: previous.time,
+            // durata vechii programări (la manichiură poate fi alt serviciu, altă durată)
+            service: previous.service || booking.service,
+            duration: previous.duration,
             email: previous.email || booking.email,
           })
         )
@@ -200,12 +234,13 @@ async function sendBookingModification(booking, previous) {
       html: userHtml,
       extra: { attachments },
     },
-    { subject: "Rendez-vous modifié", html: clinicHtml }
+    { subject: clinicSubject("Rendez-vous modifié", opts), html: clinicHtml },
+    nailTechCopy(opts, "Rendez-vous modifié – Ongles", `<p>Un rendez-vous a été modifié :</p>${oldLine}${detailsList(booking)}`)
   );
 }
 
 // Trimite email de anulare rezervare către client și clinică
-async function sendBookingCancellation(booking) {
+async function sendBookingCancellation(booking, opts = {}) {
   const intro = `
 <p>Bonjour Madame ${esc(booking.name)},</p>
 <p>Nous vous informons qu'à votre demande ou pour d'autres raisons, votre rendez-vous au Centre Esthétique Basilix a été annulé. Si vous estimez qu'il s'agit d'une erreur de notre part, n'hésitez pas à nous le faire savoir en répondant à ce message.</p>`;
@@ -225,7 +260,8 @@ async function sendBookingCancellation(booking) {
       html: intro + calendarLine + rest,
       extra: { attachments: icsFile("annulation-rendez-vous.ics", buildCancelIcs(booking)) },
     },
-    { subject: "Votre rendez-vous a été annulé", html: intro + rest }
+    { subject: clinicSubject("Votre rendez-vous a été annulé", opts), html: intro + rest },
+    nailTechCopy(opts, "Rendez-vous annulé – Ongles", `<p>Ce rendez-vous a été annulé :</p>${detailsList(booking)}`)
   );
 }
 
@@ -271,8 +307,9 @@ function alertBlock(row) {
   const a = ALERTS[row.action];
   const before =
     row.before && row.before.data ? `<p>Avant la modification :</p>${detailsList(row.before)}` : "";
+  const calendar = row.calendar === "ongles" ? "<p><strong>Calendrier :</strong> Ongles (manucure)</p>" : "";
   return `<p><strong>⚠ ${a.title}.</strong></p>
-<p>${a.advice}</p>${detailsList(row)}${before}`;
+<p>${a.advice}</p>${calendar}${detailsList(row)}${before}`;
 }
 
 // Alertă către clinică: rezervări șterse / adăugate / modificate fără să treacă prin
@@ -311,7 +348,7 @@ async function sendBookingReminder(record) {
 
   const html = `
 <p>Bonjour Madame ${esc(record.name)},</p>
-<p>Nous vous rappelons que vous avez un rendez-vous prévu au Centre Esthétique Basilix, le <strong>${esc(dateDisplay)}</strong> à <strong>${esc(record.time)}</strong>.</p>
+<p>Nous vous rappelons que vous avez un rendez-vous prévu au Centre Esthétique Basilix, le <strong>${esc(dateDisplay)}</strong> à <strong>${esc(timeLabel(record))}</strong>.</p>
 <p>Nous vous remercions pour votre ponctualité et nous espérons vous offrir notre meilleur service.</p>
 <p>À bientôt !</p>
 <br />

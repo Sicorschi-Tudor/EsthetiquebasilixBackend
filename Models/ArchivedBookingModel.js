@@ -14,6 +14,7 @@ const archivedBookingSchema = new mongoose.Schema(
     tel: String,
     service: String,
     archivedAt: { type: Date, default: Date.now },
+    calendar: String, // "ongles" pentru unghii; lipsă = estetică
   },
   { collection: "bookings_archive", versionKey: false, strict: false }
 );

@@ -22,7 +22,8 @@ const emailOutboxSchema = new mongoose.Schema(
       tel: String,
       service: String,
     },
-    previous: { data: String, time: String, email: String }, // la modificare: slotul vechi
+    previous: { data: String, time: String, email: String, service: String, duration: Number }, // la modificare: slotul vechi (serviciul/durata: pentru .ics-ul de anulare la manichiură)
+    calendar: String, // "esthetique" (sau lipsă) | "ongles": unde e rezervarea
     source: String, // "site" | "admin-panel" | "unknown"
     status: {
       type: String,

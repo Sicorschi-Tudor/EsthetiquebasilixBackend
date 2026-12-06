@@ -16,6 +16,7 @@ const bookingAuditSchema = new mongoose.Schema(
     tel: String,
     service: String,
     source: String, // "site" | "admin-panel" | "unknown"
+    calendar: String, // "esthetique" (sau lipsă, la rândurile vechi) | "ongles"
     emailSent: Boolean, // a plecat emailul (confirmare/anulare) cu adevărat?
     note: String, // ex. "read-back failed", "slot taken"
     // Doar la editări/ștergeri (operații de administrare): de unde a venit cererea,

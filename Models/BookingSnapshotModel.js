@@ -15,6 +15,7 @@ const bookingSnapshotSchema = new mongoose.Schema(
     tel: String,
     service: String,
     seenAt: { type: Date, default: Date.now },
+    calendar: String, // lipsă = estetică (stările salvate înainte de calendarul de unghii)
   },
   { collection: "booking_snapshot", versionKey: false }
 );

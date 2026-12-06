@@ -1,4 +1,4 @@
-const TaskModel = require("../Models/TaskModels");
+const { CALENDAR_IDS, DEFAULT_CALENDAR, modelOf, existsAnywhere } = require("./calendars");
 const BookingAudit = require("../Models/BookingAuditModel");
 const BookingSnapshot = require("../Models/BookingSnapshotModel");
 const ArchivedBooking = require("../Models/ArchivedBookingModel");
@@ -75,7 +75,7 @@ const needsAlert = (b, before) =>
 
 // Înregistrează O SINGURĂ DATĂ o modificare externă (și când două instanțe scanează
 // simultan, în timpul unui deploy). Emailul către clinică e trimis de flushAlerts().
-async function record(kind, booking, before, since) {
+async function record(kind, booking, before, since, calendar) {
   const dup = { action: kind, bookingId: booking._id };
   if (since) dup.at = { $gte: since };
   if (kind === "external-update" || kind === "moved-to-past") {
@@ -91,41 +91,53 @@ async function record(kind, booking, before, since) {
     bookingId: booking._id,
     ...pickBooking(booking),
     source: "outside-app",
+    calendar: calendar || booking.calendar || DEFAULT_CALENDAR,
     emailSent: false,
     alertPending: upcoming, // doar programările viitoare declanșează email
     alertAttempts: 0,
     before: before ? pickBooking(before) : undefined,
     note: before ? `before: ${before.data} ${before.time} ${before.name} ${before.surname}` : "",
   });
+  const cal = calendar || booking.calendar || DEFAULT_CALENDAR;
   console.error(
-    `[watcher] ⚠ ${kind}${upcoming ? "" : " (past appointment)"}: ${booking.data} ${booking.time} ` +
-      `${booking.name} ${booking.surname} <${booking.email}>`
+    `[watcher] ⚠ ${kind}${upcoming ? "" : " (past appointment)"}${cal === DEFAULT_CALENDAR ? "" : ` [${cal}]`}: ` +
+      `${booking.data} ${booking.time} ${booking.name} ${booking.surname} <${booking.email}>`
   );
 }
 
-let baselined = false;
+// Fiecare calendar (estetică, unghii) are starea lui salvată; stările vechi, salvate
+// înainte de calendarul de unghii, nu au câmpul „calendar" și sunt de estetică.
+const snapFilter = (cal) =>
+  cal === DEFAULT_CALENDAR ? { $or: [{ calendar: DEFAULT_CALENDAR }, { calendar: { $exists: false } }] } : { calendar: cal };
+
+const baselined = {};
 async function detectChanges() {
+  for (const cal of CALENDAR_IDS) await detectChangesIn(cal);
+}
+
+async function detectChangesIn(cal) {
+  const Model = modelOf(cal);
   const loadedAt = new Date(); // ÎNAINTE de citire (vezi snapshotOf)
   const [current, snap] = await Promise.all([
-    TaskModel.find().lean(),
-    BookingSnapshot.find().lean(),
+    Model.find().lean(),
+    BookingSnapshot.find(snapFilter(cal)).lean(),
   ]);
 
   // Prima rulare (fără stare salvată): doar salvăm starea de referință, fără alerte.
   // După aceea comparăm mereu — chiar dacă nu există încă nicio rezervare.
-  if (!baselined && snap.length === 0) {
+  if (!baselined[cal] && snap.length === 0) {
     // Dacă salvarea eșuează, NU marcăm referința ca făcută: altfel scanarea următoare
     // ar raporta toate rezervările existente ca „adăugate în afara aplicației".
     if (current.length) {
       await BookingSnapshot.insertMany(
-        current.map((b) => ({ _id: b._id, ...snapshotOf(b, loadedAt) })),
+        current.map((b) => ({ _id: b._id, ...snapshotOf(b, loadedAt), calendar: cal })),
         { ordered: false }
       );
     }
-    baselined = true;
+    baselined[cal] = true;
     return;
   }
-  baselined = true;
+  baselined[cal] = true;
 
   const curById = new Map(current.map((b) => [String(b._id), b]));
   const snapById = new Map(snap.map((s) => [String(s._id), s]));
@@ -140,21 +152,21 @@ async function detectChanges() {
   await pause(RECHECK_MS);
 
   for (const s of removed) {
-    if (await TaskModel.exists({ _id: s._id })) continue; // a reapărut: decide scanarea următoare
-    if (!(await movedToArchive(s)) && !(await viaApp("delete", s))) await record("external-delete", s);
+    if (await Model.exists({ _id: s._id })) continue; // a reapărut: decide scanarea următoare
+    if (!(await movedToArchive(s)) && !(await viaApp("delete", s))) await record("external-delete", s, null, null, cal);
     await BookingSnapshot.deleteOne({ _id: s._id });
   }
   for (const b of added) {
     // Inserare anulată între timp (ex. dublură respinsă de aplicație) → nimic de semnalat.
-    if (!(await TaskModel.exists({ _id: b._id }))) continue;
-    if (!(await viaApp("create", b))) await record("external-create", b);
-    await BookingSnapshot.updateOne({ _id: b._id }, { $set: snapshotOf(b, loadedAt) }, { upsert: true });
+    if (!(await Model.exists({ _id: b._id }))) continue;
+    if (!(await viaApp("create", b))) await record("external-create", b, null, null, cal);
+    await BookingSnapshot.updateOne({ _id: b._id }, { $set: { ...snapshotOf(b, loadedAt), calendar: cal } }, { upsert: true });
   }
   for (const b of changed) {
     const s = snapById.get(String(b._id));
-    if (!(await viaApp("update", b, s.seenAt))) await record("external-update", b, s);
-    else if (movedToPast(s, b)) await record("moved-to-past", b, s);
-    await BookingSnapshot.updateOne({ _id: b._id }, { $set: snapshotOf(b, loadedAt) });
+    if (!(await viaApp("update", b, s.seenAt))) await record("external-update", b, s, null, cal);
+    else if (movedToPast(s, b)) await record("moved-to-past", b, s, null, cal);
+    await BookingSnapshot.updateOne({ _id: b._id }, { $set: { ...snapshotOf(b, loadedAt), calendar: cal } });
   }
 }
 
@@ -172,7 +184,7 @@ async function wronglyArchived() {
   const out = [];
   for (const r of rows) {
     if (isArchivable(r, before)) continue;
-    if (await TaskModel.exists({ _id: r._id })) continue; // e activă: doar o copie depășită
+    if (await existsAnywhere(r._id)) continue; // e activă: doar o copie depășită
     // Deja semnalată de la această arhivare încoace (ori ca dispărută, ori ca arhivată greșit).
     const since = r.archivedAt ? new Date(new Date(r.archivedAt).getTime() - CLOCK_SKEW_MS) : null;
     const seen = { action: { $in: ["external-archive", "external-delete"] }, bookingId: r._id };
@@ -187,7 +199,9 @@ async function detectArchiveMistakes() {
   if (!(await wronglyArchived()).length) return;
   await assertClock(); // ceas greșit pe server → nu tragem concluzii din date
   await pause(RECHECK_MS); // ex. o readucere din arhivă aflată în curs
-  for (const { row, since } of await wronglyArchived()) await record("external-archive", row, null, since);
+  for (const { row, since } of await wronglyArchived()) {
+    await record("external-archive", row, null, since, row.calendar || DEFAULT_CALENDAR);
+  }
 }
 
 // Trimite clinicii alertele în așteptare: UN SINGUR email per scanare (rezumat dacă

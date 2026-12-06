@@ -285,15 +285,19 @@ const seedDefaults = async (req, res) => {
       req.query.reset === "1" ||
       req.query.reset === "true" ||
       (req.body && req.body.reset === true);
-    const priceCount = await PriceModel.countDocuments({ kind: "price" });
+    // Prețurile de unghii (inserate la pornire) nu contează: estetica primește valorile implicite
+    // dacă nu are încă niciun preț al ei.
+    const priceCount = await PriceModel.countDocuments({ kind: "price", serviceId: { $not: /^ongles-/ } });
     const allPrices = buildDefaultPrices();
     const allLabels = buildDefaultLabels();
     let insertedPrices = 0;
     let deletedPrices = 0;
 
     if (reset) {
+      // Prețurile de unghii („ongles-…") nu au valori implicite: le păstrăm la resetare.
       const del = await PriceModel.deleteMany({
         kind: { $in: ["price", "serviceLabel"] },
+        serviceId: { $not: /^ongles-/ },
       });
       deletedPrices = del.deletedCount || 0;
       await PriceModel.insertMany(allPrices);

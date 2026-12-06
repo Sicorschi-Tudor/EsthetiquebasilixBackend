@@ -1,6 +1,16 @@
 const mongoose = require("mongoose");
 const moment = require("moment-timezone");
-const TaskModel = require("../Models/TaskModels");
+const {
+  CALENDAR_IDS,
+  DEFAULT_CALENDAR,
+  isCalendarId,
+  calendarOfService,
+  modelOf,
+  findBookingAnywhere,
+  nailInterval,
+  overlaps,
+  isNailClosedDay,
+} = require("../utils/calendars");
 const BookingAudit = require("../Models/BookingAuditModel");
 const { sendBookingReminder } = require("../utils/emailService");
 const { buildGoogleCalendarUrl, buildIcsUrl } = require("../utils/calendar");
@@ -33,7 +43,7 @@ const EMAIL_WAIT_MS = Number(process.env.EMAIL_WAIT_MS) || 10000;
 // Scrie o linie în istoricul de audit pentru fiecare operație (creare/editare/
 // ștergere) + dacă emailul aferent a plecat. Non-fatal: dacă logarea eșuează,
 // operația principală NU e afectată.
-const logAudit = async (action, doc, { source, emailSent, note, req, before } = {}) => {
+const logAudit = async (action, doc, { source, emailSent, note, req, before, calendar } = {}) => {
   try {
     const row = await BookingAudit.create({
       // La editări: cum arăta rezervarea ÎNAINTE (cine o avea, la ce oră).
@@ -48,6 +58,7 @@ const logAudit = async (action, doc, { source, emailSent, note, req, before } = 
       tel: doc && doc.tel,
       service: doc && doc.service,
       source: source || "unknown",
+      calendar: calendar || DEFAULT_CALENDAR,
       emailSent: !!emailSent,
       note: note || "",
       ...(req ? requestMeta(req) : {}),
@@ -83,7 +94,9 @@ const sourceOf = (req, fallback) => {
 };
 
 const emailInfo = (r) => ({ sent: !!r.sent, status: r.status, reason: r.reason || "" });
-const slotKey = (b) => `${b.data}|${b.time}`;
+// Lacătul: la estetică pe slot (data+ora); la unghii pe toată ziua meșterului, pentru că
+// două programări cu începuturi diferite se pot suprapune.
+const slotKey = (b, calendar) => (calendar === "ongles" ? `ongles|${b.data}` : `${calendar}|${b.data}|${b.time}`);
 const TAKEN = { status: 409, body: { error: "Time slot already taken" } };
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -91,9 +104,9 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // dacă pe slot există mai multe rezervări, rămâne doar cea cu _id-ul cel mai mic.
 // Fără index mai verificăm o dată după o pauză scurtă, ca scrierea unui
 // concurent dintr-un alt proces să fie sigur vizibilă și decizia să fie aceeași.
-async function losesSlotRace(data, time, myId) {
+async function losesSlotRace(Model, data, time, myId) {
   const check = async () => {
-    const occ = await TaskModel.find({ data, time }).sort({ _id: 1 }).select({ _id: 1 }).lean();
+    const occ = await Model.find({ data, time }).sort({ _id: 1 }).select({ _id: 1 }).lean();
     return occ.length > 1 && String(occ[0]._id) !== String(myId);
   };
   if (await check()) return true;
@@ -104,8 +117,8 @@ async function losesSlotRace(data, time, myId) {
   return false;
 }
 
-async function slotOverbooked(data, time) {
-  const over = async () => (await TaskModel.countDocuments({ data, time })) > 1;
+async function slotOverbooked(Model, data, time) {
+  const over = async () => (await Model.countDocuments({ data, time })) > 1;
   if (await over()) return true;
   if (!isSlotIndexActive()) {
     await pause(150);
@@ -114,9 +127,33 @@ async function slotOverbooked(data, time) {
   return false;
 }
 
+// UNGHII: programările din aceeași zi care se suprapun cu intervalul lui `b`
+// (în afară de `excludeId` și de aceeași rezervare refăcută de aceeași clientă).
+async function nailConflicts(b, excludeId) {
+  const Model = modelOf("ongles");
+  const [y, m, d] = String(b.data).split("-");
+  const sameDay = await Model.find({ data: { $in: [b.data, `${d}-${m}-${y}`] } }).lean();
+  const mine = nailInterval(b);
+  return sameDay.filter(
+    (o) => String(o._id) !== String(excludeId || "") && overlaps(nailInterval(o), mine)
+  );
+}
+
+// GET /tasks/get                  → programările de estetică (exact ca înainte)
+// GET /tasks/get?calendar=ongles  → programările meșterului de unghii
+// GET /tasks/get?calendar=all     → toate, fiecare cu câmpul „calendar"
 const getTasks = async (req, res) => {
   try {
-    const tasks = await TaskModel.find().lean();
+    const which = String((req.query && req.query.calendar) || DEFAULT_CALENDAR);
+    if (which !== "all" && !isCalendarId(which)) return res.status(400).json({ error: "Unknown calendar" });
+    const ids = which === "all" ? CALENDAR_IDS : [which];
+    const parts = await Promise.all(
+      ids.map(async (cal) => {
+        const list = await modelOf(cal).find().lean();
+        return which === DEFAULT_CALENDAR ? list : list.map((b) => ({ ...b, calendar: cal }));
+      })
+    );
+    const tasks = parts.flat();
     // Datele de disponibilitate trebuie să fie mereu proaspete — fără cache.
     res.set("Cache-Control", "no-store");
     res.status(200).json(tasks);
@@ -131,31 +168,48 @@ const getTasks = async (req, res) => {
 const saveTask = async (req, res) => {
   try {
     const source = sourceOf(req, "site");
-    const { value: booking, error } = validateBooking(req.body || {});
+    // Calendarul (meșterul) se deduce din serviciu; dacă cererea îl precizează, trebuie să se potrivească.
+    const calendar = calendarOfService(req.body && req.body.service);
+    const { value: booking, error } = validateBooking(req.body || {}, { calendar });
     if (error) return res.status(400).json({ error });
+    const asked = req.body && req.body.calendar;
+    if (asked != null && asked !== "" && asked !== calendar) {
+      return res.status(400).json({ error: "Service belongs to another calendar" });
+    }
+    const Model = modelOf(calendar);
     if (source !== "admin-panel" && isPastSlot(booking.data, booking.time)) {
       return res.status(400).json({ error: "This time slot is in the past" });
+    }
+    // Manichiura: miercurea și zilele de concediu ale meșterului sunt închise (pe site).
+    if (calendar === "ongles" && source !== "admin-panel" && isNailClosedDay(booking.data)) {
+      return res.status(400).json({ error: "The nail technician does not work on this day" });
     }
     const { data, time } = booking;
 
     // Sub lacătul slotului rulează DOAR operațiile din DB (rapide). Emailul pleacă
     // după eliberarea lacătului: un Gmail lent nu mai ține pe loc alte cereri.
-    const out = await withSlotLock(slotKey(booking), async () => {
+    const out = await withSlotLock(slotKey(booking, calendar), async () => {
       // Același slot scris în alt format (date vechi / modificate în afara aplicației,
       // ex. „23-11-2026" sau „16:00") → tot ocupat. Forma canonică e verificată atomic
       // chiar de inserarea de mai jos.
-      if (await TaskModel.exists({ ...slotFilter(data, time), $nor: [{ data, time }] })) {
+      if (calendar === "ongles") {
+        // Unghii: intervalul nu se poate suprapune cu altă programare. Reîncercarea
+        // ACELEIAȘI rezervări (același început, aceeași clientă) trece mai departe —
+        // inserarea de mai jos o recunoaște („deja înregistrat").
+        const others = (await nailConflicts(booking)).filter((o) => !sameBooking(o, booking));
+        if (others.length) return TAKEN;
+      } else if (await Model.exists({ ...slotFilter(data, time), $nor: [{ data, time }] })) {
         return TAKEN;
       }
 
       // Emailul e pus în coadă ÎNAINTE de scriere: dacă serverul cade între
       // scriere și trimitere, worker-ul îl reia — dar numai după ce verifică DB-ul.
-      const job = await createJob("confirmation", booking, { source });
+      const job = await createJob("confirmation", booking, { source, calendar });
 
       let result;
       try {
         // Inserare atomică: se scrie DOAR dacă slotul (data+ora) e liber.
-        result = await TaskModel.findOneAndUpdate(
+        result = await Model.findOneAndUpdate(
           { data, time },
           { $setOnInsert: booking },
           { upsert: true, new: true, includeResultMetadata: true, lean: true }
@@ -194,29 +248,36 @@ const saveTask = async (req, res) => {
 
       // Plasă de siguranță (dacă indexul unic ar lipsi vreodată): o singură
       // rezervare rămâne pe slot, a doua inserare e anulată imediat.
-      if (await losesSlotRace(data, time, insertedId)) {
-        await TaskModel.deleteOne({ _id: insertedId });
+      // Unghii: dacă între timp (alt proces) a apărut o programare suprapusă, a noastră
+      // se retrage — niciodată două intervale suprapuse.
+      const lost =
+        calendar === "ongles"
+          ? (await nailConflicts(booking, insertedId)).length > 0
+          : await losesSlotRace(Model, data, time, insertedId);
+      if (lost) {
+        await Model.deleteOne({ _id: insertedId });
         await skipJob(job, "rolled back: slot already taken");
         // Ștergere făcută de aplicație (anularea dublurii) → apare ca atare în audit.
         await logAudit("delete", { ...booking, _id: insertedId }, {
           source,
+          calendar,
           note: "rolled back: duplicate insert on an occupied slot",
         });
         return TAKEN;
       }
 
       // Recitire din DB: rezervarea e chiar acolo, exact cu datele ei?
-      const saved = await TaskModel.findById(insertedId).lean();
+      const saved = await Model.findById(insertedId).lean();
       if (!sameBooking(saved, booking)) {
         await skipJob(job, "read-back failed");
-        await logAudit("create", { ...booking, _id: insertedId }, { source, note: "read-back failed" });
+        await logAudit("create", { ...booking, _id: insertedId }, { source, calendar, note: "read-back failed" });
         return { status: 500, body: { error: "Booking could not be confirmed. Please try again." } };
       }
 
       await attachBooking(job, insertedId);
       // Auditul se scrie IMEDIAT după confirmarea din DB (înaintea emailului), ca
       // detectorul de modificări externe să recunoască mereu operațiile aplicației.
-      const auditId = await logAudit("create", saved, { source, note: "email pending" });
+      const auditId = await logAudit("create", saved, { source, calendar, note: "email pending" });
       return { job, auditId, saved };
     });
 
@@ -230,6 +291,7 @@ const saveTask = async (req, res) => {
     return res.status(201).json({
       ...pickBooking(saved),
       _id: saved._id,
+      calendar,
       emailSent: r.sent,
       email: emailInfo(r),
       googleCalendarUrl: buildGoogleCalendarUrl(saved),
@@ -250,17 +312,30 @@ const updateTask = async (req, res) => {
   if (!mongoose.isValidObjectId(id)) return res.status(400).json({ error: "Invalid id" });
 
   try {
-    const current = await TaskModel.findById(id).lean();
-    if (!current) return res.status(404).json({ error: "Booking not found" });
+    const found = await findBookingAnywhere(id);
+    if (!found) return res.status(404).json({ error: "Booking not found" });
+    const { calendar, doc: current } = found;
+    const Model = modelOf(calendar);
 
     const merged = pickBooking(current);
     for (const f of Object.keys(merged)) {
       if (req.body && req.body[f] !== undefined) merged[f] = req.body[f];
     }
-    const { value: next, error } = validateBooking(merged);
+    // O programare rămâne la meșterul ei: mutarea la alt calendar = ștergere + programare nouă.
+    const asked = req.body && req.body.calendar;
+    if (calendarOfService(merged.service) !== calendar || (asked != null && asked !== "" && asked !== calendar)) {
+      return res.status(400).json({ error: "Service belongs to another calendar" });
+    }
+    const { value: next, error } = validateBooking(merged, { calendar });
     if (error) return res.status(400).json({ error });
 
-    const previous = { data: current.data, time: current.time, email: current.email };
+    const previous = {
+      data: current.data,
+      time: current.time,
+      email: current.email,
+      service: current.service,
+      duration: current.duration,
+    };
     const changed = !sameBooking(next, current);
     // Rezervarea e dată ALTEI persoane (ex. „Update" apăsat pe rândul greșit, sau o
     // programare refolosită pentru altă clientă): clienta anterioară își pierde
@@ -271,20 +346,23 @@ const updateTask = async (req, res) => {
         ` → ${next.name} ${next.surname} <${next.email}>`
       : "";
 
-    const out = await withSlotLock(slotKey(next), async () => {
+    const out = await withSlotLock(slotKey(next, calendar), async () => {
       // Slotul țintă trebuie să fie liber (exceptând chiar această rezervare), în
       // orice format ar fi fost scrisă o altă rezervare pe el.
-      const conflict = await TaskModel.findOne({
-        ...slotFilter(next.data, next.time),
-        _id: { $ne: id },
-      }).lean();
+      const conflict =
+        calendar === "ongles"
+          ? (await nailConflicts(next, id)).length > 0
+          : await Model.findOne({
+              ...slotFilter(next.data, next.time),
+              _id: { $ne: id },
+            }).lean();
       if (conflict) return TAKEN;
 
       // Emailurile sunt puse în coadă ÎNAINTE de scriere (ca la creare).
       const jobs = replaced
         ? {
-            cancel: await createJob("cancellation", pickBooking(current), { source, bookingId: id }),
-            main: await createJob("confirmation", next, { source, bookingId: id }),
+            cancel: await createJob("cancellation", pickBooking(current), { source, bookingId: id, calendar }),
+            main: await createJob("confirmation", next, { source, bookingId: id, calendar }),
           }
         : {
             // Nimic schimbat → retrimitem confirmarea (așa se folosea „salvează din nou");
@@ -293,13 +371,14 @@ const updateTask = async (req, res) => {
               source,
               bookingId: id,
               previous,
+              calendar,
             }),
           };
       const skipAll = (why) => Promise.all(Object.values(jobs).map((j) => skipJob(j, why)));
 
       let updated;
       try {
-        updated = await TaskModel.findByIdAndUpdate(
+        updated = await Model.findByIdAndUpdate(
           id,
           { $set: next },
           { new: true, runValidators: true }
@@ -321,32 +400,45 @@ const updateTask = async (req, res) => {
       // Plasă de siguranță (doar fără indexul unic): dacă slotul a ajuns dublu ocupat,
       // anulăm editarea — dar numai dacă vechiul slot e încă liber (altfel revenirea
       // ar crea o dublură acolo; atunci păstrăm editarea și semnalăm în log).
-      if (await slotOverbooked(next.data, next.time)) {
-        const oldTaken = await TaskModel.exists({
-          data: current.data,
-          time: current.time,
-          _id: { $ne: id },
-        });
+      const overbooked =
+        calendar === "ongles"
+          ? (await nailConflicts(next, id)).length > 0
+          : await slotOverbooked(Model, next.data, next.time);
+      if (overbooked) {
+        const oldTaken =
+          calendar === "ongles"
+            ? (await nailConflicts(current, id)).length > 0
+            : await Model.exists({
+                data: current.data,
+                time: current.time,
+                _id: { $ne: id },
+              });
         if (!oldTaken) {
-          await TaskModel.updateOne({ _id: id }, { $set: pickBooking(current) });
+          await Model.updateOne(
+            { _id: id },
+            calendar === "ongles" && current.duration == null
+              ? { $set: pickBooking(current), $unset: { duration: "" } }
+              : { $set: { ...pickBooking(current), ...(current.duration != null ? { duration: current.duration } : {}) } }
+          );
           await skipAll("rolled back: slot already taken");
-          await logAudit("update", { ...next, _id: id }, { source, req, before: current, note: "rolled back: duplicate slot" });
+          await logAudit("update", { ...next, _id: id }, { source, req, calendar, before: current, note: "rolled back: duplicate slot" });
           return TAKEN;
         }
         console.error(`⚠️ Slot ${next.data} ${next.time} overbooked and old slot taken — manual check needed`);
       }
 
       // Recitire din DB: modificarea e chiar acolo?
-      const verified = await TaskModel.findById(id).lean();
+      const verified = await Model.findById(id).lean();
       if (!sameBooking(verified, next)) {
         await skipAll("read-back failed");
-        await logAudit("update", { ...next, _id: id }, { source, req, before: current, note: "read-back failed" });
+        await logAudit("update", { ...next, _id: id }, { source, req, calendar, before: current, note: "read-back failed" });
         return { status: 500, body: { error: "Update could not be confirmed." } };
       }
 
       const auditId = await logAudit("update", verified, {
         source,
         req,
+        calendar,
         before: current,
         note: replacedNote || "email pending",
       });
@@ -362,6 +454,7 @@ const updateTask = async (req, res) => {
     ]);
     return res.json({
       ...out.verified,
+      ...(calendar !== DEFAULT_CALENDAR ? { calendar } : {}),
       emailSent: r.sent,
       email: emailInfo(r),
       ...(rc ? { replacedClient: { ...pickBooking(current), cancellation: emailInfo(rc) } } : {}),
@@ -381,30 +474,32 @@ const deleteTask = async (req, res) => {
   if (!mongoose.isValidObjectId(id)) return res.status(400).json({ error: "Invalid id" });
 
   try {
-    const current = await TaskModel.findById(id).lean();
-    if (!current) return res.status(404).json({ error: "Booking not found" });
+    const found = await findBookingAnywhere(id);
+    if (!found) return res.status(404).json({ error: "Booking not found" });
+    const { calendar, doc: current } = found;
+    const Model = modelOf(calendar);
 
-    const job = await createJob("cancellation", pickBooking(current), { source, bookingId: id });
+    const job = await createJob("cancellation", pickBooking(current), { source, bookingId: id, calendar });
 
-    const deleted = await TaskModel.findByIdAndDelete(id).lean();
+    const deleted = await Model.findByIdAndDelete(id).lean();
     if (!deleted) {
       await skipJob(job, "already deleted");
       return res.status(404).json({ error: "Booking not found" });
     }
-    if (await TaskModel.exists({ _id: id })) {
+    if (await Model.exists({ _id: id })) {
       await skipJob(job, "delete not confirmed");
-      await logAudit("delete", deleted, { source, req, note: "delete not confirmed" });
+      await logAudit("delete", deleted, { source, req, calendar, note: "delete not confirmed" });
       return res.status(500).json({ error: "Delete could not be confirmed." });
     }
     // Dacă rezervarea s-a schimbat între citire și ștergere (ex. o editare chiar în
     // acel moment), anularea descrie starea REALĂ ștearsă (dată, oră, .ics corect).
     if (!sameBooking(deleted, current)) await updatePayload(job, pickBooking(deleted));
 
-    const auditId = await logAudit("delete", deleted, { source, req, note: "email pending" });
+    const auditId = await logAudit("delete", deleted, { source, req, calendar, note: "email pending" });
     const r = await attemptWithin(job, EMAIL_WAIT_MS, (done) => finishAudit(auditId, done));
     return res.json({
       message: "Payment deleted successfully",
-      deletedPayment: deleted,
+      deletedPayment: calendar !== DEFAULT_CALENDAR ? { ...deleted, calendar } : deleted,
       notified: r.sent,
       email: emailInfo(r),
     });
@@ -416,7 +511,7 @@ const deleteTask = async (req, res) => {
 
 const checkNextDayRecord = async () => {
   try {
-    const tasks = await TaskModel.find();
+    const tasks = (await Promise.all(CALENDAR_IDS.map((cal) => modelOf(cal).find().lean()))).flat();
     const currentDate = moment().tz("Europe/Paris");
     const nextDay = currentDate.clone().add(1, "day");
     const nextDayStr = nextDay.format("DD-MM-YYYY");

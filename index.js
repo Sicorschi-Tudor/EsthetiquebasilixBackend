@@ -6,6 +6,8 @@ const priceRoutes = require("./routes/PriceRoute");
 const cors = require("cors");
 const cron = require("node-cron");
 const TaskModel = require("./Models/TaskModels");
+const NailBooking = require("./Models/NailBookingModel");
+const { ensureNailDefaultPrices } = require("./utils/nailPrices");
 const EmailOutbox = require("./Models/EmailOutboxModel");
 const { buildIcs } = require("./utils/calendar");
 const { checkNextDayRecord } = require("./controllers/TaskControllers");
@@ -34,6 +36,11 @@ let slotIndexOk = false;
 // createIndexes DOAR creează indexul lipsă — nu șterge și nu modifică niciun document.
 async function ensureSlotIndex() {
   try {
+    await NailBooking.createIndexes(); // calendarul de unghii: aceeași regulă, o programare pe oră
+  } catch (e) {
+    console.error("⚠️ Indexul unic {data,time} pentru unghii nu a putut fi creat:", e.message);
+  }
+  try {
     await TaskModel.createIndexes();
   } catch (idxErr) {
     console.error(
@@ -43,8 +50,8 @@ async function ensureSlotIndex() {
     );
   }
   try {
-    const idx = await TaskModel.collection.indexes();
-    slotIndexOk = idx.some((i) => i.unique && i.key && i.key.data === 1 && i.key.time === 1);
+    const unique = (idx) => idx.some((i) => i.unique && i.key && i.key.data === 1 && i.key.time === 1);
+    slotIndexOk = unique(await TaskModel.collection.indexes()) && unique(await NailBooking.collection.indexes());
   } catch (e) {
     slotIndexOk = false;
   }
@@ -57,14 +64,18 @@ async function ensureSlotIndex() {
 let bookingsCapped = null;
 async function checkCapped() {
   try {
-    const [info] = await mongoose.connection.db.listCollections({ name: TaskModel.collection.name }).toArray();
-    bookingsCapped = !!(info && info.options && info.options.capped);
-    if (bookingsCapped) {
-      console.error(
-        `⚠️ Colecția de programări are LIMITĂ (${info.options.size} octeți): rezervările vechi dispar singure. ` +
-          "Rulează: node scripts/uncap.js --apply"
-      );
+    let capped = false;
+    for (const Model of [TaskModel, NailBooking]) {
+      const [info] = await mongoose.connection.db.listCollections({ name: Model.collection.name }).toArray();
+      if (info && info.options && info.options.capped) {
+        capped = true;
+        console.error(
+          `⚠️ Colecția de programări „${Model.collection.name}" are LIMITĂ (${info.options.size} octeți): ` +
+            "rezervările vechi dispar singure. Rulează: node scripts/uncap.js --apply"
+        );
+      }
     }
+    bookingsCapped = capped;
   } catch (e) {
     console.error("Capped check failed:", e.message);
   }
@@ -97,6 +108,7 @@ const startServer = async () => {
     );
 
     await checkCapped();
+    await ensureNailDefaultPrices(); // prețurile inițiale la unghii, o singură dată
 
     // Reverificare periodică: dacă indexul dispare vreodată, e recreat automat,
     // iar până atunci controller-ele aplică verificarea anti-dublură suplimentară.
@@ -184,17 +196,18 @@ if (process.env.DISABLE_CRON !== "1") {
 app.get("/health", async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
-    const [pending, failed, active, archived] = await Promise.all([
+    const [pending, failed, active, archived, ongles] = await Promise.all([
       EmailOutbox.countDocuments({ status: { $in: ["pending", "sending"] } }),
       EmailOutbox.countDocuments({ status: "failed" }),
       TaskModel.estimatedDocumentCount(),
       ArchivedBooking.estimatedDocumentCount(),
+      NailBooking.estimatedDocumentCount(),
     ]);
     res.json({
       db: mongoose.connection.readyState === 1 ? "ok" : "down",
       uniqueSlotIndex: slotIndexOk,
       emailOutbox: { pending, failed },
-      bookings: { active, archived, capped: bookingsCapped },
+      bookings: { active, archived, capped: bookingsCapped, ongles },
     });
   } catch (e) {
     res.status(500).json({ db: "error", error: e.message });

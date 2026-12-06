@@ -1,4 +1,8 @@
 const moment = require("moment-timezone");
+const { nailDuration } = require("./calendars");
+
+// Durata evenimentului din calendar: a serviciului de unghii, altfel o oră (estetică).
+const durationOf = (b) => (Number(b && b.duration) > 0 ? Number(b.duration) : nailDuration(b && b.service) || 60);
 
 const TZ = "Europe/Brussels";
 const LOCATION = "Avenue Charles-Quint 420, 1082 Berchem-Sainte-Agathe, Bruxelles";
@@ -51,7 +55,7 @@ function escapeIcs(str) {
 }
 
 // Construiește conținutul fișierului .ics (iCalendar) pentru o programare.
-// DTEND = start + 1h (durata slotului) — OBLIGATORIU ca iOS/Apple Calendar să poată
+// DTEND = start + durata (1h la estetică; durata serviciului la manichiură) — OBLIGATORIU ca iOS/Apple Calendar să poată
 // SALVA evenimentul (fără DTEND, iOS îl afișează dar nu-l salvează). În descriere se
 // precizează că durata reală variază după serviciu.
 // Include o notificare cu 2 zile înainte de programare.
@@ -68,7 +72,7 @@ function buildIcs(booking) {
   const { data, time, service, name, surname } = booking;
   const start = startMoment(data, time);
   if (!start.isValid()) return null;
-  const end = start.clone().add(1, "hour");
+  const end = start.clone().add(durationOf(booking), "minutes");
 
   const uid = icsUid(booking);
   const summary = `Rendez-vous Esthétique Basilix — ${service}`;
@@ -109,7 +113,7 @@ function buildCancelIcs(booking) {
   const { data, time, service } = booking;
   const start = startMoment(data, time);
   if (!start.isValid()) return null;
-  const end = start.clone().add(1, "hour");
+  const end = start.clone().add(durationOf(booking), "minutes");
 
   const lines = [
     "BEGIN:VCALENDAR",
@@ -138,7 +142,7 @@ function buildGoogleCalendarUrl(booking) {
   const { data, time, service } = booking;
   const start = startMoment(data, time);
   if (!start.isValid()) return null;
-  const end = start.clone().add(1, "hour");
+  const end = start.clone().add(durationOf(booking), "minutes");
 
   const params = new URLSearchParams({
     action: "TEMPLATE",

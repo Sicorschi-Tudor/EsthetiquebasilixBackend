@@ -1,4 +1,4 @@
-const TaskModel = require("../Models/TaskModels");
+const { modelOf, DEFAULT_CALENDAR } = require("./calendars");
 const EmailOutbox = require("../Models/EmailOutboxModel");
 const {
   sendBookingConfirmation,
@@ -18,13 +18,14 @@ const MIN_AGE_MS = Number(process.env.OUTBOX_MIN_AGE_MS) || 2 * 60 * 1000;
 const INTERVAL_MS = Number(process.env.OUTBOX_INTERVAL_MS) || 60 * 1000;
 const STUCK_MS = Number(process.env.OUTBOX_STUCK_MS) || 10 * 60 * 1000;
 
-function createJob(kind, payload, { bookingId, previous, source } = {}) {
+function createJob(kind, payload, { bookingId, previous, source, calendar } = {}) {
   return EmailOutbox.create({
     kind,
     payload,
     bookingId,
     previous,
     source,
+    calendar: calendar || DEFAULT_CALENDAR,
     status: "pending",
     nextAttemptAt: new Date(),
   });
@@ -84,10 +85,11 @@ async function invalidReason(job) {
   const p = job.payload || {};
   if (!stillRelevant(job)) return "appointment already started";
 
+  const Model = modelOf(job.calendar);
   if (job.kind === "confirmation" || job.kind === "modification") {
     const booking = job.bookingId
-      ? await TaskModel.findById(job.bookingId).lean()
-      : await TaskModel.findOne({ data: p.data, time: p.time }).lean();
+      ? await Model.findById(job.bookingId).lean()
+      : await Model.findOne({ data: p.data, time: p.time }).lean();
     if (!booking) return "booking not found in DB";
     if (!sameBooking(booking, p)) return "booking in DB differs from email";
     // Job de creare rămas fără bookingId (server oprit / eroare între scriere și
@@ -111,10 +113,10 @@ async function invalidReason(job) {
     // Rezervarea există încă și e tot a ACESTEI cliente → nu e anulată (ex. ștergerea
     // n-a reușit). Dacă înregistrarea a fost dată altei persoane, clienta anterioară
     // chiar și-a pierdut programarea → anularea pleacă.
-    const rec = job.bookingId ? await TaskModel.findById(job.bookingId).lean() : null;
+    const rec = job.bookingId ? await Model.findById(job.bookingId).lean() : null;
     if (rec && isSamePersonAfterEdit(p, rec)) return "booking still exists in DB";
     // Aceeași clientă s-a reprogramat pe același slot → anularea ar induce în eroare.
-    const again = await TaskModel.findOne({ data: p.data, time: p.time }).lean();
+    const again = await Model.findOne({ data: p.data, time: p.time }).lean();
     if (again && sameClient(again, p)) return "client re-booked the same slot";
     // Aceeași programare a aceleiași cliente se anulează o singură dată (ex. ștergere
     // reîncercată după o eroare). Aceeași înregistrare poate fi anulată pentru alte
@@ -140,9 +142,9 @@ async function invalidReason(job) {
 }
 
 const SENDERS = {
-  confirmation: (job) => sendBookingConfirmation(job.payload),
-  modification: (job) => sendBookingModification(job.payload, job.previous),
-  cancellation: (job) => sendBookingCancellation(job.payload),
+  confirmation: (job) => sendBookingConfirmation(job.payload, { calendar: job.calendar }),
+  modification: (job) => sendBookingModification(job.payload, job.previous, { calendar: job.calendar }),
+  cancellation: (job) => sendBookingCancellation(job.payload, { calendar: job.calendar }),
 };
 
 async function scheduleRetry(job, errMsg) {

@@ -1,6 +1,6 @@
 const mongoose = require("mongoose");
 const moment = require("moment-timezone");
-const TaskModel = require("../Models/TaskModels");
+const { CALENDAR_IDS, DEFAULT_CALENDAR, modelOf } = require("./calendars");
 const ArchivedBooking = require("../Models/ArchivedBookingModel");
 const BookingSnapshot = require("../Models/BookingSnapshotModel");
 const BookingAudit = require("../Models/BookingAuditModel");
@@ -43,12 +43,15 @@ async function assertClock() {
 }
 
 // Mută un lot. Întoarce id-urile mutate efectiv și câte au rămas active (schimbate între timp).
-async function moveBatch(batch) {
+async function moveBatch(cal, batch) {
+  const Model = modelOf(cal);
   const archivedAt = new Date();
+  // Programările de unghii păstrează în arhivă calendarul lor (pentru o eventuală readucere).
+  const tag = cal === DEFAULT_CALENDAR ? {} : { calendar: cal };
   // 1. Copia în arhivă (idempotentă: o rulare întreruptă poate fi reluată oricând).
   await ArchivedBooking.collection.bulkWrite(
     batch.map((b) => ({
-      replaceOne: { filter: { _id: b._id }, replacement: { ...b, archivedAt }, upsert: true },
+      replaceOne: { filter: { _id: b._id }, replacement: { ...b, archivedAt, ...tag }, upsert: true },
     })),
     { ordered: false }
   );
@@ -57,13 +60,13 @@ async function moveBatch(batch) {
   const copied = batch.filter((b) => sameState(copies.get(String(b._id)), b));
   if (!copied.length) return { moved: [], changed: 0, failed: batch.length };
   // 3. Ștergerea din lista activă, doar dacă rezervarea e exact cum a fost copiată.
-  await TaskModel.collection.bulkWrite(
+  await Model.collection.bulkWrite(
     copied.map((b) => ({ deleteOne: { filter: exactFilter(b) } })),
     { ordered: false }
   );
   // 4. Cele schimbate între timp au rămas active → copia lor din arhivă nu mai are rost.
   const ids = copied.map((b) => b._id);
-  const still = new Set((await TaskModel.find({ _id: { $in: ids } }).select({ _id: 1 }).lean()).map((d) => String(d._id)));
+  const still = new Set((await Model.find({ _id: { $in: ids } }).select({ _id: 1 }).lean()).map((d) => String(d._id)));
   if (still.size) {
     await ArchivedBooking.deleteMany({ _id: { $in: ids.filter((id) => still.has(String(id))) }, archivedAt });
   }
@@ -73,6 +76,36 @@ async function moveBatch(batch) {
   return { moved, changed: still.size, failed: batch.length - copied.length };
 }
 
+// Citirea completă a unui calendar, reluată dacă e întreruptă de o ștergere simultană
+// (ex. pe o colecție cu limită, sau un cursor închis de server).
+const RETRYABLE = new Set([43, 136, 175]); // CursorNotFound, CappedPositionLost, QueryPlanKilled
+async function readCalendar(cal) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await modelOf(cal).collection.find().toArray();
+    } catch (e) {
+      if (!RETRYABLE.has(e.code) || attempt >= 5) throw e;
+      await new Promise((r) => setTimeout(r, 50 * attempt));
+    }
+  }
+}
+
+// Ce e de arhivat într-un calendar: programările trecute, de la cea mai veche.
+async function pastIn(cal, before) {
+  const all = await readCalendar(cal);
+  const past = all
+    .filter((b) => isArchivable(b, before))
+    .sort((a, b) => canonicalDate(a.data).localeCompare(canonicalDate(b.data)) || (String(a._id) < String(b._id) ? -1 : 1));
+  // O programare pe care detectorul o știe încă viitoare a fost mutată pe o zi trecută în
+  // ultimele minute: rămâne activă până o vede detectorul (și anunță clinica).
+  const snaps = byId(await BookingSnapshot.find({ _id: { $in: past.map((b) => b._id) } }).select({ data: 1 }).lean());
+  const ready = past.filter((b) => {
+    const s = snaps.get(String(b._id));
+    return !s || isArchivable(s, before);
+  });
+  return { all, past, ready };
+}
+
 let running = false;
 async function archivePastBookings({ limit = MAX_PER_RUN, dryRun = false, now } = {}) {
   if (running) return { skipped: "already running" };
@@ -80,42 +113,38 @@ async function archivePastBookings({ limit = MAX_PER_RUN, dryRun = false, now } 
   try {
     await assertClock();
     const before = archiveBefore(now);
-    const all = await TaskModel.collection.find().toArray();
-    const past = all
-      .filter((b) => isArchivable(b, before))
-      .sort((a, b) => canonicalDate(a.data).localeCompare(canonicalDate(b.data)) || (String(a._id) < String(b._id) ? -1 : 1));
-    // O programare pe care detectorul o știe încă viitoare a fost mutată pe o zi trecută în
-    // ultimele minute: rămâne activă până o vede detectorul (și anunță clinica).
-    const snaps = byId(await BookingSnapshot.find({ _id: { $in: past.map((b) => b._id) } }).select({ data: 1 }).lean());
-    const ready = past.filter((b) => {
-      const s = snaps.get(String(b._id));
-      return !s || isArchivable(s, before);
-    });
-    const result = {
-      before,
-      active: all.length,
-      past: past.length,
-      waiting: past.length - ready.length,
-      unreadable: all.filter((b) => !canonicalDate(b.data)).length,
-      moved: 0,
-      changed: 0,
-      failed: 0,
-    };
-    if (dryRun) return { ...result, dryRun: true };
+    const result = { before, active: 0, past: 0, waiting: 0, unreadable: 0, moved: 0, changed: 0, failed: 0, byCalendar: {} };
+    let left = limit;
+    for (const cal of CALENDAR_IDS) {
+      const { all, past, ready } = await pastIn(cal, before);
+      const r = {
+        active: all.length,
+        past: past.length,
+        waiting: past.length - ready.length,
+        unreadable: all.filter((b) => !canonicalDate(b.data)).length,
+        moved: 0,
+        changed: 0,
+        failed: 0,
+      };
+      if (!dryRun) {
+        // O copie rămasă în arhivă de la o rulare întreruptă, pentru o rezervare care e din
+        // nou activă și viitoare, e depășită: adevărul e în lista activă.
+        const upcoming = all.filter((b) => !isArchivable(b, before)).map((b) => b._id);
+        if (upcoming.length) await ArchivedBooking.deleteMany({ _id: { $in: upcoming } });
 
-    // O copie rămasă în arhivă de la o rulare întreruptă, pentru o rezervare care e din
-    // nou activă și viitoare, e depășită: adevărul e în lista activă.
-    const upcoming = all.filter((b) => !isArchivable(b, before)).map((b) => b._id);
-    if (upcoming.length) await ArchivedBooking.deleteMany({ _id: { $in: upcoming } });
-
-    const todo = ready.slice(0, limit);
-    for (let i = 0; i < todo.length; i += BATCH) {
-      const r = await moveBatch(todo.slice(i, i + BATCH));
-      result.moved += r.moved.length;
-      result.changed += r.changed;
-      result.failed += r.failed;
+        const todo = ready.slice(0, Math.max(0, left));
+        for (let i = 0; i < todo.length; i += BATCH) {
+          const m = await moveBatch(cal, todo.slice(i, i + BATCH));
+          r.moved += m.moved.length;
+          r.changed += m.changed;
+          r.failed += m.failed;
+        }
+        left -= r.moved;
+      }
+      result.byCalendar[cal] = r;
+      for (const k of ["active", "past", "waiting", "unreadable", "moved", "changed", "failed"]) result[k] += r[k];
     }
-    return result;
+    return dryRun ? { ...result, dryRun: true } : result;
   } finally {
     running = false;
   }
@@ -141,21 +170,23 @@ async function runNightlyArchive() {
 async function restoreArchived(id) {
   const doc = await ArchivedBooking.collection.findOne({ _id: new mongoose.Types.ObjectId(String(id)) });
   if (!doc) return { restored: false, reason: "not in archive" };
-  const { archivedAt, ...booking } = doc;
+  const { archivedAt, calendar, ...booking } = doc;
+  const Model = modelOf(calendar);
   try {
-    await TaskModel.collection.insertOne(booking);
+    await Model.collection.insertOne(booking);
     await BookingAudit.create({
       action: "create",
       bookingId: booking._id,
       ...pickBooking(booking),
       source: "archive",
+      calendar: calendar || DEFAULT_CALENDAR,
       emailSent: false,
       note: "restored from archive",
     });
   } catch (e) {
     if (e.code !== 11000) throw e;
     // Deja activă cu același _id → doar curățăm copia; altfel slotul e ocupat de altcineva.
-    if (!(await TaskModel.collection.findOne({ _id: booking._id }))) return { restored: false, reason: "slot already taken" };
+    if (!(await Model.collection.findOne({ _id: booking._id }))) return { restored: false, reason: "slot already taken" };
   }
   await ArchivedBooking.deleteOne({ _id: booking._id });
   return { restored: true };

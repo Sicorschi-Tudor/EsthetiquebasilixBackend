@@ -18,6 +18,7 @@ if (!uri) {
   const { archivePastBookings, restoreArchived } = require("../utils/bookingArchive");
   const ArchivedBooking = require("../Models/ArchivedBookingModel");
   const TaskModel = require("../Models/TaskModels");
+  const NailBooking = require("../Models/NailBookingModel");
 
   const at = process.argv.indexOf("--restore");
   if (at > 0) {
@@ -27,7 +28,11 @@ if (!uri) {
   } else {
     console.log("verificare (nimic schimbat):", JSON.stringify(await archivePastBookings({ dryRun: true })));
   }
-  console.log("active:", await TaskModel.countDocuments(), "| în arhivă:", await ArchivedBooking.countDocuments());
+  console.log(
+    "active:", await TaskModel.countDocuments(),
+    "| unghii active:", await NailBooking.countDocuments(),
+    "| în arhivă:", await ArchivedBooking.countDocuments()
+  );
   await mongoose.disconnect();
 })().catch((e) => {
   console.error("EROARE:", e.message);
