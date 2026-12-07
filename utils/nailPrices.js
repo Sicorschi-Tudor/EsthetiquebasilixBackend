@@ -17,7 +17,7 @@ const NAIL_PRICE_GROUPS = [
     serviceId: "ongles-extensions",
     group: "Ongles – Extensions – Capsules (Tips) & Pop-it",
     rows: [
-      { label: "Pose complète avec capsules (tips)", basePrice: 60, note: "(65 min)" },
+      { label: "Pose complète avec capsules (tips)", basePrice: 60, note: "(60 min)" },
       { label: "Pose complète Pop-it – Taille courte", basePrice: 70, note: "(120 min)" },
       { label: "Pose complète Pop-it – Taille moyenne", basePrice: 80, note: "(150 min)" },
       { label: "Pose complète Pop-it – Taille longue", basePrice: 90, note: "(180 min)" },
