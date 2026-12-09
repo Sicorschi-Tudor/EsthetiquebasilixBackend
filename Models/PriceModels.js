@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 // Colecția "Preturi" (DB esthetiquebasilixdb) — un singur loc pentru:
 //  - configul secțiunii Offres  → un singur document, kind: "offer"
 //  - rândurile de preț editabile → multe documente, kind: "price"
+//  - serviciile ascunse pe site   → un document per serviciu, kind: "visibility"
 //
 // Notă: numele exact al colecției ("Preturi") e impus de a treia oară în
 // mongoose.model(...) mai jos, ca să mapeze pe tabela creată de client în Atlas.
@@ -10,12 +11,16 @@ const priceSchema = new mongoose.Schema(
   {
     kind: {
       type: String,
-      enum: ["offer", "price", "serviceLabel"],
+      enum: ["offer", "price", "serviceLabel", "visibility"],
       required: true,
     },
 
     // ---- câmp pentru kind: "serviceLabel" (etichetă promo per serviciu) ----
     promoLabel: { type: String, default: "" }, // ex. "OFFRE SEPTEMBRE"
+
+    // ---- câmp pentru kind: "visibility" (serviciu ascuns pe site-ul clienților) ----
+    // Un document per serviceId; programările existente nu sunt afectate.
+    hidden: { type: Boolean, default: false },
 
     // ---- câmpuri pentru kind: "price" ----
     serviceId: { type: String, default: "" }, // id-ul cardului de pe site, ex. "lifting-hifu"

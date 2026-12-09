@@ -22,7 +22,11 @@ const getConfig = async (req, res) => {
         promoLabel: d.promoLabel || "",
         group: d.group || "",
       }));
-    res.status(200).json({ offer, prices, serviceLabels });
+    // Serviciile ascunse de admin pe site-ul clienților (id-urile cardurilor).
+    const hiddenServices = docs
+      .filter((d) => d.kind === "visibility" && d.hidden && d.serviceId)
+      .map((d) => d.serviceId);
+    res.status(200).json({ offer, prices, serviceLabels, hiddenServices });
   } catch (error) {
     console.error("getConfig error:", error.message);
     res.status(500).json({ error: "Failed to fetch prices" });
@@ -141,6 +145,28 @@ const updateLabel = async (req, res) => {
   } catch (error) {
     console.error("updateLabel error:", error.message);
     res.status(500).json({ error: "Failed to update label" });
+  }
+};
+
+// PUT /preturi/visibility  { serviceId, hidden }  → ascunde / reafișează un serviciu pe
+// site-ul clienților (card, categorii, lista din formular). Adminul și programările
+// existente nu sunt afectate. Nu e atins de resetarea prețurilor (alt `kind`).
+const updateVisibility = async (req, res) => {
+  try {
+    const { serviceId, hidden, group } = req.body || {};
+    if (!serviceId || typeof serviceId !== "string")
+      return res.status(400).json({ error: "serviceId required" });
+    if (typeof hidden !== "boolean")
+      return res.status(400).json({ error: "hidden must be true or false" });
+    const doc = await PriceModel.findOneAndUpdate(
+      { kind: "visibility", serviceId },
+      { $set: { kind: "visibility", serviceId, hidden, group: group || "" } },
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
+    res.json({ serviceId: doc.serviceId, hidden: doc.hidden });
+  } catch (error) {
+    console.error("updateVisibility error:", error.message);
+    res.status(500).json({ error: "Failed to update visibility" });
   }
 };
 
@@ -336,5 +362,6 @@ module.exports = {
   deletePrice,
   updateOffer,
   updateLabel,
+  updateVisibility,
   seedDefaults,
 };
