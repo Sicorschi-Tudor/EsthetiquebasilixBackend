@@ -112,6 +112,11 @@ const DEFAULT_NAIL_TECH_EMAIL = "manucure.basilix@gmail.com";
 const nailTechEmail = () =>
   String(process.env.NAIL_TECH_EMAIL == null ? DEFAULT_NAIL_TECH_EMAIL : process.env.NAIL_TECH_EMAIL).trim();
 
+// Perioade în care miercurile SUNT disponibile (excepție de la „miercurea nu lucrează"),
+// cerută de salon: decembrie 2026. Din ianuarie 2027 miercurile sunt din nou închise.
+// Aceeași listă e pe site (src/utils/ongles.ts) și în admin (src/lib/ongles.ts).
+const NAIL_OPEN_WEDNESDAYS = [["2026-12-01", "2026-12-31"]];
+
 // ---- Zilele în care meșterul de manichiură NU lucrează (doar programările la unghii) ----
 // În fiecare miercuri + perioadele de mai jos (inclusiv capetele). Estetica nu e afectată.
 // Aceeași listă e pe site (src/utils/ongles.ts) și în admin (src/lib/ongles.ts).
@@ -127,12 +132,13 @@ function isNailClosedDay(data) {
   if (m) iso = `${m[3]}-${m[2]}-${m[1]}`;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
   const [y, mo, d] = iso.split("-").map(Number);
-  if (new Date(Date.UTC(y, mo - 1, d)).getUTCDay() === 3) return true; // miercuri
+  if (new Date(Date.UTC(y, mo - 1, d)).getUTCDay() === 3 && !NAIL_OPEN_WEDNESDAYS.some(([from, to]) => iso >= from && iso <= to)) return true; // miercuri (în afară de excepții)
   return NAIL_CLOSED_RANGES.some(([from, to]) => iso >= from && iso <= to);
 }
 
 module.exports = {
   NAIL_CLOSED_RANGES,
+  NAIL_OPEN_WEDNESDAYS,
   isNailClosedDay,
   CALENDARS,
   CALENDAR_IDS,
